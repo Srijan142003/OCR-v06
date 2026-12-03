@@ -647,6 +647,17 @@ fn main() {
     );
 
     let mut model = OcrNet::new(&devices[0]);
+    let mut model_gpu1 = if num_gpus == 2 {
+        let mut init_store = BurnpackStore::from_bytes(None);
+        model.save_into(&mut init_store).unwrap();
+        let bytes = init_store.get_bytes().unwrap();
+        let mut load_store = BurnpackStore::from_bytes(Some(bytes));
+        let mut m1 = OcrNet::new(&devices[1]);
+        m1.load_from(&mut load_store).unwrap();
+        Some(m1.set_require_grad(true))
+    } else {
+        None
+    };
     let mut optim = AdamWConfig::new().with_weight_decay(1e-2).init();
 
     let mut best_val_acc = 0.0f32;
@@ -701,8 +712,17 @@ fn main() {
                     .unzip();
                 let flat_imgs1: Vec<f32> = imgs1.into_iter().flatten().collect();
 
+                let mut m1 = model_gpu1.take().unwrap();
+                {
+                    let mut sync_store = BurnpackStore::from_bytes(None);
+                    model.save_into(&mut sync_store).unwrap();
+                    let bytes = sync_store.get_bytes().unwrap();
+                    let mut load_store = BurnpackStore::from_bytes(Some(bytes));
+                    m1.load_from(&mut load_store).unwrap();
+                }
+                m1 = m1.set_require_grad(true);
+
                 let m0 = model.clone();
-                let m1 = model.clone().fork(&devices[1]).set_require_grad(true);
                 let d0 = &devices[0];
                 let d1 = &devices[1];
 
@@ -714,6 +734,7 @@ fn main() {
 
                 let avg_grads = merge_grads_onto_primary(&model, &devices[0], g0, g1, 0.5);
                 model = optim.step(lr, model, avg_grads);
+                model_gpu1 = Some(m1);
                 train_loss_sum += 0.5 * (l0 + l1);
             } else {
                 let (imgs, lbls): (Vec<Vec<f32>>, Vec<i64>) = chunk
