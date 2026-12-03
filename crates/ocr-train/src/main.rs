@@ -351,9 +351,9 @@ fn main() {
     fs::create_dir_all(&output_dir).unwrap();
 
     #[cfg(feature = "train-cuda")]
-    let device = Device::cuda(0);
+    let device = Device::cuda(0).autodiff();
     #[cfg(not(feature = "train-cuda"))]
-    let device = Device::flex();
+    let device = Device::flex().autodiff();
 
     println!("Initializing OCR-v06 training on device: {:?}", device);
     let map = emnist_byclass_map();
