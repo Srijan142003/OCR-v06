@@ -338,6 +338,9 @@ fn handle_client(mut stream: TcpStream, model: &OcrNet, device: &Device) {
             let mut char_items = Vec::with_capacity(boxes.len());
 
             for b in &boxes {
+                if b.space_before {
+                    full_text.push(' ');
+                }
                 let (ch, conf) = model.predict_patch(&b.patch, device);
                 full_text.push(ch);
                 char_items.push(format!(

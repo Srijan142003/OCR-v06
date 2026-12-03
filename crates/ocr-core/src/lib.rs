@@ -144,6 +144,7 @@ pub struct CharBox {
     pub w: usize,
     pub h: usize,
     pub patch: Vec<f32>,
+    pub space_before: bool,
 }
 
 /// Adaptive integral-image thresholding + connected-component bounding-box segmentation.
@@ -265,18 +266,65 @@ pub fn segment_characters(gray: &[f32], w: usize, h: usize) -> Vec<CharBox> {
         }
     }
 
-    raw_boxes.sort_by(|a, b| {
-        let same_line = (a.1 as isize - b.1 as isize).abs() < (a.3.max(b.3) as isize / 2);
-        if same_line {
-            a.0.cmp(&b.0)
-        } else {
-            a.1.cmp(&b.1)
-        }
-    });
+    if raw_boxes.is_empty() {
+        return Vec::new();
+    }
 
-    raw_boxes
-        .into_iter()
-        .map(|(bx, by, bw, bh)| {
+    // Group into horizontal text lines by vertical center, then sort each line left-to-right
+    raw_boxes.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut lines: Vec<Vec<(usize, usize, usize, usize)>> = Vec::new();
+    for b in raw_boxes {
+        let b_cy = b.1 as f32 + b.3 as f32 * 0.5;
+        if let Some(last_line) = lines.last_mut() {
+            let line_cy = last_line
+                .iter()
+                .map(|c| c.1 as f32 + c.3 as f32 * 0.5)
+                .sum::<f32>()
+                / last_line.len() as f32;
+            let line_h = last_line.iter().map(|c| c.3).max().unwrap_or(1) as f32;
+            if (b_cy - line_cy).abs() <= line_h * 0.65 {
+                last_line.push(b);
+                continue;
+            }
+        }
+        lines.push(vec![b]);
+    }
+
+    let mut out = Vec::new();
+    for (line_idx, line) in lines.iter_mut().enumerate() {
+        line.sort_by_key(|b| b.0);
+
+        let mut widths: Vec<f32> = line.iter().map(|b| b.2 as f32).collect();
+        widths.sort_by(|a, b| a.total_cmp(b));
+        let med_w = widths[widths.len() / 2];
+
+        let mut gaps: Vec<f32> = line
+            .windows(2)
+            .filter_map(|pair| {
+                let right_prev = pair[0].0 + pair[0].2;
+                let g = pair[1].0 as f32 - right_prev as f32;
+                (g > 0.0).then_some(g)
+            })
+            .collect();
+        gaps.sort_by(|a, b| a.total_cmp(b));
+        let med_gap = if gaps.is_empty() {
+            med_w * 0.18
+        } else {
+            gaps[gaps.len() / 2]
+        };
+
+        let space_threshold = (med_w * 0.45).max(med_gap * 2.2);
+
+        for (i, &(bx, by, bw, bh)) in line.iter().enumerate() {
+            let space_before = if i == 0 {
+                line_idx > 0
+            } else {
+                let prev_right = line[i - 1].0 + line[i - 1].2;
+                let gap = bx as f32 - prev_right as f32;
+                gap > space_threshold
+            };
+
             let mut crop = vec![0.0f32; bw * bh];
             for yy in 0..bh {
                 for xx in 0..bw {
@@ -284,15 +332,18 @@ pub fn segment_characters(gray: &[f32], w: usize, h: usize) -> Vec<CharBox> {
                     crop[yy * bw + xx] = (1.0 - px).clamp(0.0, 1.0);
                 }
             }
-            CharBox {
+            out.push(CharBox {
                 x: bx,
                 y: by,
                 w: bw,
                 h: bh,
                 patch: normalize_patch(&crop, bw, bh),
-            }
-        })
-        .collect()
+                space_before,
+            });
+        }
+    }
+
+    out
 }
 
 #[derive(Module, Debug)]
