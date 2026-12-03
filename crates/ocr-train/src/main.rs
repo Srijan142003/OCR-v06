@@ -7,17 +7,14 @@ use std::{
 };
 
 use burn::{
-    module::{Module, ModuleVisitor, ParamId},
+    module::{Module, ModuleVisitor, Param, ParamId},
     nn::loss::CrossEntropyLossConfig,
     optim::{AdamWConfig, GradientsParams},
     store::{BurnpackStore, ModuleSnapshot},
-    tensor::{Device, Int, Tensor, TensorData, backend::AutodiffBackend},
+    tensor::{Device, Int, Tensor, TensorData},
 };
 use ocr_core::{IMG_SIZE, NUM_CLASSES, OcrNet, char_to_idx, normalize_patch};
 use rayon::prelude::*;
-
-type TrainBackend = <ocr_core::Backend as burn::tensor::backend::Backend>::InnerBackend;
-type AdBackend = ocr_core::Backend;
 
 #[derive(Clone)]
 struct Sample {
@@ -339,58 +336,51 @@ fn emnist_byclass_map() -> Vec<u8> {
     map
 }
 
-/// Collects ParamIds in deterministic module traversal order
 struct ParamIdCollector {
     ids: Vec<ParamId>,
 }
 
-impl ModuleVisitor<AdBackend> for ParamIdCollector {
-    fn visit_float<const D: usize>(&mut self, id: ParamId, _tensor: &Tensor<D>) {
-        self.ids.push(id);
+impl ModuleVisitor for ParamIdCollector {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        self.ids.push(param.id);
     }
 }
 
-/// Extracts raw leaf gradients from a device replica's autodiff graph by tensor reference,
-/// bypassing ParamId lookup so forked/cloned replicas on secondary GPUs never panic.
 struct LeafGradExtractor<'a> {
-    grads: &'a mut <AdBackend as AutodiffBackend>::Gradients,
+    grads: &'a mut burn::tensor::Gradients,
     primary_ids: &'a [ParamId],
     primary_device: &'a Device,
     out: GradientsParams,
     cursor: usize,
 }
 
-impl<'a> ModuleVisitor<AdBackend> for LeafGradExtractor<'a> {
-    fn visit_float<const D: usize>(&mut self, _id: ParamId, tensor: &Tensor<D>) {
+impl<'a> ModuleVisitor for LeafGradExtractor<'a> {
+    fn visit_float<const D: usize>(&mut self, p: &Param<Tensor<D>>) {
         let primary_id = self.primary_ids[self.cursor];
         self.cursor += 1;
-        if let Some(g) = self.grads.remove::<TrainBackend, D>(tensor) {
-            let g_primary = Tensor::<D>::from_inner(g).to_device(self.primary_device).inner();
-            self.out.register::<TrainBackend, D>(primary_id, g_primary);
+        if let Some(g) = p.val().grad_remove(self.grads) {
+            let g_primary = g.to_device(self.primary_device);
+            self.out.register::<D>(primary_id, g_primary);
         }
     }
 }
 
-/// Averages two GradientsParams aligned to `primary_ids` on `primary_device`
-struct GradAverager<'a> {
+struct GradAverager {
     g0: GradientsParams,
     g1: GradientsParams,
     out: GradientsParams,
-    _phantom: std::marker::PhantomData<&'a ()>,
 }
 
-impl<'a> ModuleVisitor<AdBackend> for GradAverager<'a> {
-    fn visit_float<const D: usize>(&mut self, id: ParamId, _tensor: &Tensor<D>) {
-        match (
-            self.g0.remove::<TrainBackend, D>(id),
-            self.g1.remove::<TrainBackend, D>(id),
-        ) {
+impl ModuleVisitor for GradAverager {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        let id = param.id;
+        match (self.g0.remove::<D>(id), self.g1.remove::<D>(id)) {
             (Some(a), Some(b)) => {
                 let avg = (a + b) * 0.5;
-                self.out.register::<TrainBackend, D>(id, avg);
+                self.out.register::<D>(id, avg);
             }
-            (Some(a), None) => self.out.register::<TrainBackend, D>(id, a),
-            (None, Some(b)) => self.out.register::<TrainBackend, D>(id, b),
+            (Some(a), None) => self.out.register::<D>(id, a),
+            (None, Some(b)) => self.out.register::<D>(id, b),
             (None, None) => {}
         }
     }
@@ -568,7 +558,6 @@ fn main() {
                     g0,
                     g1,
                     out: GradientsParams::new(),
-                    _phantom: std::marker::PhantomData,
                 };
                 model.visit(&mut avg);
                 model = optim.step(lr, model, avg.out);
