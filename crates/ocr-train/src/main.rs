@@ -468,7 +468,7 @@ fn main() {
         if val_acc > best_val_acc {
             best_val_acc = val_acc;
             let save_path = output_dir.join("ocr_v06_best.bpk");
-            let mut store = BurnpackStore::from_file(&save_path);
+            let _ = fs::remove_file(&save_path); let mut store = BurnpackStore::from_file(&save_path);
             model
                 .save_into(&mut store)
                 .expect("Failed to save Burnpack checkpoint");
