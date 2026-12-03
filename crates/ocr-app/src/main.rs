@@ -57,6 +57,14 @@ fn load_pgm(path: &Path) -> Result<(Vec<f32>, usize, usize), String> {
     Ok((pixels, w, h))
 }
 
+fn json_escape_char(c: char) -> String {
+    match c {
+        '"' => "\\\"".into(),
+        '\\' => "\\\\".into(),
+        _ => c.to_string(),
+    }
+}
+
 const INDEX_HTML: &str = r#"<!doctype html>
 <html>
 <head>
@@ -64,95 +72,303 @@ const INDEX_HTML: &str = r#"<!doctype html>
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>OCR-v06 Pure Rust Scanner</title>
   <style>
-    body { font-family: system-ui, sans-serif; background: #111; color: #eee; max-width: 680px; margin: 2rem auto; padding: 0 1rem; }
-    canvas { background: #fff; border-radius: 8px; touch-action: none; width: 100%; height: 220px; cursor: crosshair; }
-    .row { display: flex; gap: 0.75rem; margin: 1rem 0; }
-    button { padding: 0.6rem 1.2rem; font-size: 1rem; border: none; border-radius: 6px; cursor: pointer; font-weight: 600; }
-    #scan { background: #3b82f6; color: #fff; }
-    #clear { background: #333; color: #eee; }
-    #out { background: #1e1e1e; padding: 1rem; border-radius: 8px; font-family: monospace; font-size: 1.25rem; min-height: 2rem; }
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0f1115; color: #e6edf3; max-width: 760px; margin: 1.5rem auto; padding: 0 1rem; }
+    h2 { margin-bottom: 0.4rem; }
+    .sub { color: #8b949e; font-size: 0.92rem; margin-bottom: 1rem; }
+    .tabs { display: flex; gap: 0.5rem; margin-bottom: 0.75rem; }
+    .tab { background: #1c2128; color: #adbac7; border: 1px solid #30363d; padding: 0.5rem 1rem; border-radius: 6px; cursor: pointer; font-weight: 600; }
+    .tab.active { background: #2563eb; color: #fff; border-color: #2563eb; }
+    .panel { display: none; }
+    .panel.active { display: block; }
+    canvas { background: #fff; border-radius: 8px; touch-action: none; width: 100%; height: auto; display: block; border: 1px solid #30363d; }
+    #pad { cursor: crosshair; }
+    .upload-box { border: 2px dashed #30363d; border-radius: 8px; padding: 1.25rem; text-align: center; background: #161b22; margin-bottom: 0.75rem; }
+    .upload-box input[type=file] { display: none; }
+    .upload-label { display: inline-block; background: #1f6feb; color: #fff; padding: 0.6rem 1.1rem; border-radius: 6px; cursor: pointer; font-weight: 600; }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; margin: 0.85rem 0; }
+    button.action { padding: 0.6rem 1.2rem; font-size: 0.95rem; border: none; border-radius: 6px; cursor: pointer; font-weight: 600; }
+    #scan { background: #238636; color: #fff; }
+    #clear { background: #21262d; color: #c9d1d9; border: 1px solid #30363d; }
+    .slider-wrap { display: flex; align-items: center; gap: 0.4rem; font-size: 0.85rem; color: #8b949e; margin-left: auto; }
+    #result-box { background: #161b22; border: 1px solid #30363d; padding: 1rem; border-radius: 8px; margin-top: 0.75rem; }
+    #text-out { font-family: ui-monospace, monospace; font-size: 1.5rem; font-weight: 700; letter-spacing: 0.06em; word-break: break-all; margin-bottom: 0.75rem; color: #58a6ff; }
+    #chips { display: flex; flex-wrap: wrap; gap: 0.45rem; }
+    .chip { display: flex; flex-direction: column; align-items: center; padding: 0.35rem 0.55rem; border-radius: 6px; background: #0d1117; border: 1px solid #30363d; min-width: 44px; }
+    .chip .ch { font-family: ui-monospace, monospace; font-size: 1.15rem; font-weight: 700; }
+    .chip .cf { font-size: 0.72rem; margin-top: 2px; }
+    .hi { border-color: #238636; color: #3fb950; }
+    .md { border-color: #9e6a03; color: #d29922; }
+    .lo { border-color: #da3633; color: #f85149; }
   </style>
 </head>
 <body>
-  <h2>OCR-v06 Pure-Rust Handwriting &amp; Symbol Scanner</h2>
-  <canvas id="pad" width="640" height="220"></canvas>
-  <div class="row">
-    <button id="scan">Recognize</button>
-    <button id="clear">Clear</button>
+  <h2>OCR-v06 Pure-Rust Handwriting & Symbol Scanner</h2>
+  <div class="sub">Draw directly or capture/upload a photo of handwritten characters, equations, or symbols.</div>
+
+  <div class="tabs">
+    <button class="tab active" data-tab="draw">Draw Canvas</button>
+    <button class="tab" data-tab="photo">Camera / Photo Upload</button>
   </div>
-  <div id="out">Draw characters or symbols above...</div>
+
+  <div id="tab-draw" class="panel active">
+    <canvas id="pad" width="640" height="220"></canvas>
+  </div>
+
+  <div id="tab-photo" class="panel">
+    <div class="upload-box">
+      <label class="upload-label" for="file-input">Take Photo or Choose Image</label>
+      <input id="file-input" type="file" accept="image/*" capture="environment" />
+      <div style="margin-top:0.5rem;font-size:0.82rem;color:#8b949e;">Supports JPG, PNG, WebP — dark ink on light paper works best</div>
+    </div>
+    <canvas id="photo-canvas" width="640" height="240"></canvas>
+  </div>
+
+  <div class="controls">
+    <button id="scan" class="action">Recognize</button>
+    <button id="clear" class="action">Clear</button>
+    <label class="slider-wrap">Brush: <input id="brush" type="range" min="4" max="20" value="10" /></label>
+  </div>
+
+  <div id="result-box">
+    <div id="text-out">Ready to scan...</div>
+    <div id="chips"></div>
+  </div>
+
   <script>
-    const c = document.getElementById('pad'), ctx = c.getContext('2d');
-    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
-    ctx.strokeStyle = '#000'; ctx.lineWidth = 10; ctx.lineCap = 'round';
+    let mode = 'draw';
+    const pad = document.getElementById('pad'), pctx = pad.getContext('2d');
+    const photoCanvas = document.getElementById('photo-canvas'), phctx = photoCanvas.getContext('2d');
+    let rawPhotoImage = null;
+
+    function resetPad() {
+      pctx.fillStyle = '#fff';
+      pctx.fillRect(0, 0, pad.width, pad.height);
+    }
+    resetPad();
+
+    function resetPhoto() {
+      phctx.fillStyle = '#fff';
+      phctx.fillRect(0, 0, photoCanvas.width, photoCanvas.height);
+      rawPhotoImage = null;
+    }
+    resetPhoto();
+
+    document.querySelectorAll('.tab').forEach(btn => {
+      btn.onclick = () => {
+        document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+        document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+        btn.classList.add('active');
+        mode = btn.dataset.tab;
+        document.getElementById('tab-' + mode).classList.add('active');
+      };
+    });
+
     let drawing = false;
     const pos = e => {
-      const r = c.getBoundingClientRect(), t = e.touches ? e.touches[0] : e;
-      return [(t.clientX - r.left) * (c.width / r.width), (t.clientY - r.top) * (c.height / r.height)];
+      const r = pad.getBoundingClientRect(), t = e.touches ? e.touches[0] : e;
+      return [(t.clientX - r.left) * (pad.width / r.width), (t.clientY - r.top) * (pad.height / r.height)];
     };
-    c.onpointerdown = e => { drawing = true; ctx.beginPath(); ctx.moveTo(...pos(e)); };
-    c.onpointermove = e => { if (drawing) { ctx.lineTo(...pos(e)); ctx.stroke(); } };
+    pad.onpointerdown = e => {
+      drawing = true;
+      pctx.strokeStyle = '#000';
+      pctx.lineWidth = Number(document.getElementById('brush').value);
+      pctx.lineCap = 'round';
+      pctx.lineJoin = 'round';
+      pctx.beginPath();
+      pctx.moveTo(...pos(e));
+    };
+    pad.onpointermove = e => { if (drawing) { pctx.lineTo(...pos(e)); pctx.stroke(); } };
     window.onpointerup = () => drawing = false;
+
+    document.getElementById('file-input').onchange = e => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const img = new Image();
+      img.onload = () => {
+        const maxW = 640;
+        const scale = Math.min(1, maxW / img.width);
+        photoCanvas.width = Math.round(img.width * scale);
+        photoCanvas.height = Math.round(img.height * scale);
+        phctx.drawImage(img, 0, 0, photoCanvas.width, photoCanvas.height);
+        rawPhotoImage = phctx.getImageData(0, 0, photoCanvas.width, photoCanvas.height);
+        runOcr();
+      };
+      img.src = URL.createObjectURL(file);
+    };
+
     document.getElementById('clear').onclick = () => {
-      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
-      document.getElementById('out').textContent = '';
+      if (mode === 'draw') resetPad();
+      else { resetPhoto(); document.getElementById('file-input').value = ''; }
+      document.getElementById('text-out').textContent = 'Ready to scan...';
+      document.getElementById('chips').innerHTML = '';
     };
-    document.getElementById('scan').onclick = async () => {
-      const img = ctx.getImageData(0, 0, c.width, c.height).data;
-      const gray = new Uint8Array(c.width * c.height);
-      for (let i = 0; i < gray.length; i++) gray[i] = img[i * 4];
-      const res = await fetch(`/ocr?w=${c.width}&h=${c.height}`, { method: 'POST', body: gray });
-      document.getElementById('out').textContent = await res.text();
-    };
+
+    async function runOcr() {
+      const target = mode === 'draw' ? pad : photoCanvas;
+      const tctx = mode === 'draw' ? pctx : phctx;
+      if (mode === 'photo' && rawPhotoImage) {
+        tctx.putImageData(rawPhotoImage, 0, 0);
+      }
+      const imgData = tctx.getImageData(0, 0, target.width, target.height).data;
+      const gray = new Uint8Array(target.width * target.height);
+      for (let i = 0; i < gray.length; i++) {
+        const r = imgData[i * 4], g = imgData[i * 4 + 1], b = imgData[i * 4 + 2];
+        gray[i] = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+      }
+
+      const res = await fetch(`/ocr?w=${target.width}&h=${target.height}`, { method: 'POST', body: gray });
+      const data = await res.json();
+
+      document.getElementById('text-out').textContent = data.text || '(no characters detected)';
+      const chips = document.getElementById('chips');
+      chips.innerHTML = '';
+
+      if (Array.isArray(data.chars)) {
+        data.chars.forEach(item => {
+          const pct = (item.conf * 100).toFixed(1);
+          const tier = item.conf >= 0.85 ? 'hi' : (item.conf >= 0.60 ? 'md' : 'lo');
+          const el = document.createElement('div');
+          el.className = `chip ${tier}`;
+          el.innerHTML = `<span class="ch">${item.ch === ' ' ? '␣' : item.ch}</span><span class="cf">${pct}%</span>`;
+          chips.appendChild(el);
+
+          if (mode === 'photo') {
+            tctx.strokeStyle = item.conf >= 0.85 ? '#22c55e' : (item.conf >= 0.60 ? '#eab308' : '#ef4444');
+            tctx.lineWidth = 2;
+            tctx.strokeRect(item.x, item.y, item.w, item.h);
+          }
+        });
+      }
+    }
+
+    document.getElementById('scan').onclick = runOcr;
   </script>
 </body>
 </html>"#;
 
+/// Reads HTTP headers until `\r\n\r\n` and then reads the exact `Content-Length` body bytes.
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end;
+
+    loop {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+        if raw.len() > 65536 {
+            return None;
+        }
+    }
+
+    let header_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+    let content_length: usize = header_str
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+
+    // Cap upload buffer at 8 MB
+    if content_length > 8 * 1024 * 1024 {
+        return None;
+    }
+
+    let mut body = raw[header_end..].to_vec();
+    while body.len() < content_length {
+        let remaining = content_length - body.len();
+        let to_read = remaining.min(chunk.len());
+        let n = stream.read(&mut chunk[..to_read]).ok()?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+
+    Some((header_str, body))
+}
+
 fn handle_client(mut stream: TcpStream, model: &OcrNet, device: &Device) {
-    let mut buf = vec![0u8; 1024 * 1024];
-    let n = match stream.read(&mut buf) {
-        Ok(n) if n > 0 => n,
-        _ => return,
+    let Some((headers, body)) = read_http_request(&mut stream) else {
+        return;
     };
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let first_line = req.lines().next().unwrap_or("");
+    let first_line = headers.lines().next().unwrap_or("");
 
     if first_line.starts_with("GET / ") {
         let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             INDEX_HTML.len(),
             INDEX_HTML
         );
         let _ = stream.write_all(resp.as_bytes());
     } else if first_line.starts_with("POST /ocr") {
-        let header_end = buf[..n].windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(0) + 4;
         let query = first_line.split_whitespace().nth(1).unwrap_or("");
         let mut w = 640usize;
         let mut h = 220usize;
         if let Some(qs) = query.split('?').nth(1) {
             for kv in qs.split('&') {
                 if let Some((k, v)) = kv.split_once('=') {
-                    if k == "w" { w = v.parse().unwrap_or(640); }
-                    if k == "h" { h = v.parse().unwrap_or(220); }
+                    if k == "w" {
+                        w = v.parse().unwrap_or(640);
+                    }
+                    if k == "h" {
+                        h = v.parse().unwrap_or(220);
+                    }
                 }
             }
         }
-        let body = &buf[header_end..n];
-        let text = if body.len() >= w * h {
+
+        let json_body = if body.len() >= w * h && w > 0 && h > 0 {
             let gray: Vec<f32> = body[..w * h].iter().map(|&b| b as f32 / 255.0).collect();
             let boxes = segment_characters(&gray, w, h);
-            let recognized: String = boxes
-                .iter()
-                .map(|b| model.predict_patch(&b.patch, device).0)
-                .collect();
-            if recognized.is_empty() { "(no characters detected)".into() } else { recognized }
+
+            let mut full_text = String::with_capacity(boxes.len());
+            let mut char_items = Vec::with_capacity(boxes.len());
+
+            for b in &boxes {
+                let (ch, conf) = model.predict_patch(&b.patch, device);
+                full_text.push(ch);
+                char_items.push(format!(
+                    r#"{{"ch":"{}","conf":{:.4},"x":{},"y":{},"w":{},"h":{}}}"#,
+                    json_escape_char(ch),
+                    conf,
+                    b.x,
+                    b.y,
+                    b.w,
+                    b.h
+                ));
+            }
+
+            let escaped_text: String = full_text.chars().map(json_escape_char).collect();
+            format!(
+                r#"{{"text":"{}","chars":[{}]}}"#,
+                escaped_text,
+                char_items.join(",")
+            )
         } else {
-            format!("Incomplete buffer: got {} bytes, expected {}", body.len(), w * h)
+            format!(
+                r#"{{"text":"Incomplete buffer: got {} bytes, expected {}","chars":[]}}"#,
+                body.len(),
+                w * h
+            )
         };
+
         let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
-            text.len(),
-            text
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            json_body.len(),
+            json_body
         );
         let _ = stream.write_all(resp.as_bytes());
     }
@@ -170,10 +386,15 @@ fn main() {
     let mut model = OcrNet::new(&device);
     if Path::new(&weights_path).exists() {
         let mut store = BurnpackStore::from_file(&weights_path);
-        model.load_from(&mut store).expect("Failed to load Burnpack weights");
+        model
+            .load_from(&mut store)
+            .expect("Failed to load Burnpack weights");
         println!("Loaded weights from {}", weights_path);
     } else {
-        println!("Warning: {} not found — running with untrained weights.", weights_path);
+        println!(
+            "Warning: {} not found — running with untrained weights.",
+            weights_path
+        );
     }
 
     if args.iter().any(|a| a == "--serve") {
@@ -189,9 +410,20 @@ fn main() {
         let boxes = segment_characters(&gray, w, h);
         for (i, b) in boxes.iter().enumerate() {
             let (ch, conf) = model.predict_patch(&b.patch, &device);
-            println!("Char {}: '{}' ({:.1}% confidence) at [{}, {}, {}x{}]", i, ch, conf * 100.0, b.x, b.y, b.w, b.h);
+            println!(
+                "Char {}: '{}' ({:.1}% confidence) at [{}, {}, {}x{}]",
+                i,
+                ch,
+                conf * 100.0,
+                b.x,
+                b.y,
+                b.w,
+                b.h
+            );
         }
     } else {
-        println!("Usage:\n  cargo run --release -p ocr-app -- --serve\n  cargo run --release -p ocr-app -- sample.pgm");
+        println!(
+            "Usage:\n  cargo run --release -p ocr-app -- --serve\n  cargo run --release -p ocr-app -- sample.pgm"
+        );
     }
 }
