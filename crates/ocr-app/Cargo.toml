@@ -1,0 +1,8 @@
+[package]
+name = "ocr-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ocr-core = { path = "../ocr-core" }
+burn.workspace = true

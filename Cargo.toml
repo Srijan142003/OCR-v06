@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ocr-core",
+    "crates/ocr-train",
+    "crates/ocr-app",
+]
+
+[workspace.package]
+version = "0.6.0"
+edition = "2024"
+
+[workspace.dependencies]
+burn = { version = "0.22.1", default-features = false, features = ["std", "store"] }
+rayon = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

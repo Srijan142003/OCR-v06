@@ -1,0 +1,14 @@
+[package]
+name = "ocr-train"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["train-cuda"]
+train-cuda = ["ocr-core/train-cuda"]
+train-cpu = ["ocr-core/infer-cpu", "burn/train", "burn/autodiff"]
+
+[dependencies]
+ocr-core = { path = "../ocr-core", default-features = false }
+burn.workspace = true
+rayon.workspace = true

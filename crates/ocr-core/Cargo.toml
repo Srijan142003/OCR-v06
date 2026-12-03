@@ -1,0 +1,13 @@
+[package]
+name = "ocr-core"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["infer-cpu"]
+train-cuda = ["burn/cuda", "burn/train", "burn/autodiff", "burn/tui", "burn/fusion"]
+infer-cpu = ["burn/flex", "burn/simd", "burn/rayon"]
+
+[dependencies]
+burn.workspace = true
+rayon.workspace = true

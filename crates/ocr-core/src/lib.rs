@@ -1,0 +1,264 @@
+use burn::{
+    module::Module,
+    nn::{
+        Dropout, DropoutConfig, Linear, LinearConfig, PaddingConfig2d, Relu,
+        conv::{Conv2d, Conv2dConfig},
+        norm::{BatchNorm, BatchNormConfig},
+        pool::{AdaptiveAvgPool2d, AdaptiveAvgPool2dConfig, MaxPool2d, MaxPool2dConfig},
+    },
+    tensor::{Device, Tensor, TensorData},
+};
+
+/// 0-9 (10) + A-Z (26) + a-z (26) + core math/punctuation symbols (14) = 76 classes
+pub const CHARSET: &[u8] =
+    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+-*/=()[]{}.,:;!?";
+pub const NUM_CLASSES: usize = CHARSET.len();
+pub const IMG_SIZE: usize = 32;
+
+pub fn char_to_idx(c: u8) -> Option<usize> {
+    CHARSET.iter().position(|&b| b == c)
+}
+
+pub fn idx_to_char(idx: usize) -> char {
+    CHARSET.get(idx).map(|&b| b as char).unwrap_or('?')
+}
+
+/// Aspect-preserving resize + center padding into IMG_SIZE x IMG_SIZE (values in [0.0, 1.0]).
+pub fn normalize_patch(src: &[f32], src_w: usize, src_h: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; IMG_SIZE * IMG_SIZE];
+    if src_w == 0 || src_h == 0 {
+        return out;
+    }
+
+    let inner = (IMG_SIZE - 8) as f32;
+    let scale = inner / (src_w.max(src_h) as f32);
+    let dst_w = ((src_w as f32 * scale).round() as usize).clamp(1, IMG_SIZE - 4);
+    let dst_h = ((src_h as f32 * scale).round() as usize).clamp(1, IMG_SIZE - 4);
+    let off_x = (IMG_SIZE - dst_w) / 2;
+    let off_y = (IMG_SIZE - dst_h) / 2;
+
+    for y in 0..dst_h {
+        let sy = ((y as f32 + 0.5) / scale - 0.5).clamp(0.0, (src_h - 1) as f32);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(src_h - 1);
+        let wy = sy - y0 as f32;
+
+        for x in 0..dst_w {
+            let sx = ((x as f32 + 0.5) / scale - 0.5).clamp(0.0, (src_w - 1) as f32);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let wx = sx - x0 as f32;
+
+            let v00 = src[y0 * src_w + x0];
+            let v01 = src[y0 * src_w + x1];
+            let v10 = src[y1 * src_w + x0];
+            let v11 = src[y1 * src_w + x1];
+
+            let val = (1.0 - wy) * ((1.0 - wx) * v00 + wx * v01)
+                + wy * ((1.0 - wx) * v10 + wx * v11);
+            out[(off_y + y) * IMG_SIZE + (off_x + x)] = val.clamp(0.0, 1.0);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+pub struct CharBox {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    pub patch: Vec<f32>,
+}
+
+/// Adaptive integral-image thresholding + connected-component bounding-box segmentation.
+/// Expects grayscale pixels in [0.0, 1.0] where dark ink has lower values than bright paper.
+pub fn segment_characters(gray: &[f32], w: usize, h: usize) -> Vec<CharBox> {
+    if w == 0 || h == 0 || gray.len() != w * h {
+        return Vec::new();
+    }
+
+    // Build integral image for fast local mean thresholding
+    let stride = w + 1;
+    let mut integral = vec![0.0f64; (h + 1) * stride];
+    for y in 0..h {
+        let mut row_sum = 0.0f64;
+        for x in 0..w {
+            row_sum += gray[y * w + x] as f64;
+            integral[(y + 1) * stride + (x + 1)] = integral[y * stride + (x + 1)] + row_sum;
+        }
+    }
+
+    let radius = (w.min(h) / 16).max(8);
+    let mut binary = vec![0u8; w * h];
+    for y in 0..h {
+        let y0 = y.saturating_sub(radius);
+        let y1 = (y + radius + 1).min(h);
+        for x in 0..w {
+            let x0 = x.saturating_sub(radius);
+            let x1 = (x + radius + 1).min(w);
+            let area = ((x1 - x0) * (y1 - y0)) as f64;
+            let sum = integral[y1 * stride + x1]
+                - integral[y0 * stride + x1]
+                - integral[y1 * stride + x0]
+                + integral[y0 * stride + x0];
+            let local_mean = (sum / area) as f32;
+            // Ink pixel if significantly darker than local background
+            if gray[y * w + x] < (local_mean - 0.12).max(0.05) {
+                binary[y * w + x] = 1;
+            }
+        }
+    }
+
+    // Connected components via BFS
+    let mut visited = vec![false; w * h];
+    let mut raw_boxes: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut queue = Vec::new();
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            if binary[idx] == 1 && !visited[idx] {
+                visited[idx] = true;
+                queue.clear();
+                queue.push((x, y));
+                let (mut min_x, mut max_x, mut min_y, mut max_y) = (x, x, y, y);
+
+                let mut head = 0;
+                while head < queue.len() {
+                    let (cx, cy) = queue[head];
+                    head += 1;
+                    min_x = min_x.min(cx);
+                    max_x = max_x.max(cx);
+                    min_y = min_y.min(cy);
+                    max_y = max_y.max(cy);
+
+                    for dy in -1isize..=1 {
+                        for dx in -1isize..=1 {
+                            let nx = cx as isize + dx;
+                            let ny = cy as isize + dy;
+                            if nx >= 0 && nx < w as isize && ny >= 0 && ny < h as isize {
+                                let nidx = ny as usize * w + nx as usize;
+                                if binary[nidx] == 1 && !visited[nidx] {
+                                    visited[nidx] = true;
+                                    queue.push((nx as usize, ny as usize));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let bw = max_x - min_x + 1;
+                let bh = max_y - min_y + 1;
+                if bw >= 3 && bh >= 6 && bw * bh >= 20 {
+                    raw_boxes.push((min_x, min_y, bw, bh));
+                }
+            }
+        }
+    }
+
+    // Sort left-to-right (with line grouping tolerance)
+    raw_boxes.sort_by(|a, b| {
+        let same_line = (a.1 as isize - b.1 as isize).abs() < (a.3.max(b.3) as isize / 2);
+        if same_line {
+            a.0.cmp(&b.0)
+        } else {
+            a.1.cmp(&b.1)
+        }
+    });
+
+    raw_boxes
+        .into_iter()
+        .map(|(bx, by, bw, bh)| {
+            let mut crop = vec![0.0f32; bw * bh];
+            for yy in 0..bh {
+                for xx in 0..bw {
+                    let px = gray[(by + yy) * w + (bx + xx)];
+                    // Invert so ink is bright [0..1] on dark background, matching EMNIST
+                    crop[yy * bw + xx] = (1.0 - px).clamp(0.0, 1.0);
+                }
+            }
+            CharBox {
+                x: bx,
+                y: by,
+                w: bw,
+                h: bh,
+                patch: normalize_patch(&crop, bw, bh),
+            }
+        })
+        .collect()
+}
+
+#[derive(Module, Debug)]
+pub struct OcrNet {
+    conv1: Conv2d,
+    bn1: BatchNorm,
+    conv2: Conv2d,
+    bn2: BatchNorm,
+    conv3: Conv2d,
+    bn3: BatchNorm,
+    pool: MaxPool2d,
+    avg_pool: AdaptiveAvgPool2d,
+    drop1: Dropout,
+    fc1: Linear,
+    drop2: Dropout,
+    fc2: Linear,
+    relu: Relu,
+}
+
+impl OcrNet {
+    pub fn new(device: &Device) -> Self {
+        Self {
+            conv1: Conv2dConfig::new([1, 32], [3, 3])
+                .with_padding(PaddingConfig2d::Same)
+                .init(device),
+            bn1: BatchNormConfig::new(32).init(device),
+            conv2: Conv2dConfig::new([32, 64], [3, 3])
+                .with_padding(PaddingConfig2d::Same)
+                .init(device),
+            bn2: BatchNormConfig::new(64).init(device),
+            conv3: Conv2dConfig::new([64, 128], [3, 3])
+                .with_padding(PaddingConfig2d::Same)
+                .init(device),
+            bn3: BatchNormConfig::new(128).init(device),
+            pool: MaxPool2dConfig::new([2, 2]).with_strides([2, 2]).init(),
+            avg_pool: AdaptiveAvgPool2dConfig::new([2, 2]).init(),
+            drop1: DropoutConfig::new(0.25).init(),
+            fc1: LinearConfig::new(128 * 2 * 2, 256).init(device),
+            drop2: DropoutConfig::new(0.40).init(),
+            fc2: LinearConfig::new(256, NUM_CLASSES).init(device),
+            relu: Relu::new(),
+        }
+    }
+
+    pub fn forward(&self, x: Tensor<4>) -> Tensor<2> {
+        let x = self
+            .pool
+            .forward(self.relu.forward(self.bn1.forward(self.conv1.forward(x))));
+        let x = self
+            .pool
+            .forward(self.relu.forward(self.bn2.forward(self.conv2.forward(x))));
+        let x = self
+            .avg_pool
+            .forward(self.relu.forward(self.bn3.forward(self.conv3.forward(x))));
+        let [b, c, h, w] = x.dims();
+        let x = self.drop1.forward(x.reshape([b, c * h * w]));
+        let x = self.drop2.forward(self.relu.forward(self.fc1.forward(x)));
+        self.fc2.forward(x)
+    }
+
+    pub fn predict_patch(&self, patch: &[f32], device: &Device) -> (char, f32) {
+        let data = TensorData::new(patch.to_vec(), [1, 1, IMG_SIZE, IMG_SIZE]);
+        let input = Tensor::<4>::from_data(data, device);
+        let logits = self.forward(input);
+        let probs = burn::tensor::activation::softmax(logits, 1);
+        let values: Vec<f32> = probs.into_data().try_to_vec().unwrap();
+
+        let (best_idx, &best_prob) = values
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap();
+        (idx_to_char(best_idx), best_prob)
+    }
+}
