@@ -447,7 +447,7 @@ fn main() {
                 &device,
             );
             let logits = model.valid().forward(x);
-            let preds: Vec<i64> = logits.argmax(1).into_data().try_to_vec().unwrap();
+            let preds: Vec<i32> = logits.argmax(1).into_data().try_to_vec().unwrap();
             for (pred, sample) in preds.iter().zip(chunk.iter()) {
                 if *pred as usize == sample.label {
                     correct += 1;
