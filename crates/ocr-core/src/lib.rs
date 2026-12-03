@@ -9,7 +9,7 @@ use burn::{
     tensor::{Device, Tensor, TensorData},
 };
 
-/// 0-9 (10) + A-Z (26) + a-z (26) + core math/punctuation symbols (14) = 76 classes
+/// 0-9 (10) + A-Z (26) + a-z (26) + core math/punctuation symbols (17) = 79 classes
 pub const CHARSET: &[u8] =
     b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+-*/=()[]{}.,:;!?";
 pub const NUM_CLASSES: usize = CHARSET.len();
@@ -23,7 +23,7 @@ pub fn idx_to_char(idx: usize) -> char {
     CHARSET.get(idx).map(|&b| b as char).unwrap_or('?')
 }
 
-/// Aspect-preserving resize + center padding into IMG_SIZE x IMG_SIZE (values in [0.0, 1.0]).
+/// Aspect-preserving resize + center padding + stroke-thickness matching into IMG_SIZE x IMG_SIZE.
 pub fn normalize_patch(src: &[f32], src_w: usize, src_h: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; IMG_SIZE * IMG_SIZE];
     if src_w == 0 || src_h == 0 {
@@ -31,34 +31,63 @@ pub fn normalize_patch(src: &[f32], src_w: usize, src_h: usize) -> Vec<f32> {
     }
 
     let inner = (IMG_SIZE - 8) as f32;
-    let scale = inner / (src_w.max(src_h) as f32);
+    let max_dim = src_w.max(src_h) as f32;
+    let scale = inner / max_dim;
     let dst_w = ((src_w as f32 * scale).round() as usize).clamp(1, IMG_SIZE - 4);
     let dst_h = ((src_h as f32 * scale).round() as usize).clamp(1, IMG_SIZE - 4);
     let off_x = (IMG_SIZE - dst_w) / 2;
     let off_y = (IMG_SIZE - dst_h) / 2;
 
+    // Area-max pooling when downsampling large canvas strokes so thin lines don't vanish
+    let step_x = (src_w as f32 / dst_w as f32).max(1.0);
+    let step_y = (src_h as f32 / dst_h as f32).max(1.0);
+
     for y in 0..dst_h {
-        let sy = ((y as f32 + 0.5) / scale - 0.5).clamp(0.0, (src_h - 1) as f32);
-        let y0 = sy.floor() as usize;
-        let y1 = (y0 + 1).min(src_h - 1);
-        let wy = sy - y0 as f32;
+        let sy0 = ((y as f32 * step_y).floor() as usize).min(src_h - 1);
+        let sy1 = (((y + 1) as f32 * step_y).ceil() as usize).clamp(sy0 + 1, src_h);
 
         for x in 0..dst_w {
-            let sx = ((x as f32 + 0.5) / scale - 0.5).clamp(0.0, (src_w - 1) as f32);
-            let x0 = sx.floor() as usize;
-            let x1 = (x0 + 1).min(src_w - 1);
-            let wx = sx - x0 as f32;
+            let sx0 = ((x as f32 * step_x).floor() as usize).min(src_w - 1);
+            let sx1 = (((x + 1) as f32 * step_x).ceil() as usize).clamp(sx0 + 1, src_w);
 
-            let v00 = src[y0 * src_w + x0];
-            let v01 = src[y0 * src_w + x1];
-            let v10 = src[y1 * src_w + x0];
-            let v11 = src[y1 * src_w + x1];
-
-            let val = (1.0 - wy) * ((1.0 - wx) * v00 + wx * v01)
-                + wy * ((1.0 - wx) * v10 + wx * v11);
+            let mut max_v = 0.0f32;
+            let mut sum_v = 0.0f32;
+            let mut cnt = 0.0f32;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let v = src[sy * src_w + sx];
+                    max_v = max_v.max(v);
+                    sum_v += v;
+                    cnt += 1.0;
+                }
+            }
+            // Blend peak and area average to preserve stroke weight cleanly
+            let val = if max_dim > 40.0 {
+                0.75 * max_v + 0.25 * (sum_v / cnt)
+            } else {
+                sum_v / cnt
+            };
             out[(off_y + y) * IMG_SIZE + (off_x + x)] = val.clamp(0.0, 1.0);
         }
     }
+
+    // Light 3x3 soft dilation + anti-aliasing when downscaled from high-res canvas/photo
+    // so stroke width matches EMNIST (~2.5-3.5px thick)
+    if max_dim > 48.0 {
+        let mut thickened = out.clone();
+        for y in 1..(IMG_SIZE - 1) {
+            for x in 1..(IMG_SIZE - 1) {
+                let c = out[y * IMG_SIZE + x];
+                let cross = out[(y - 1) * IMG_SIZE + x]
+                    .max(out[(y + 1) * IMG_SIZE + x])
+                    .max(out[y * IMG_SIZE + (x - 1)])
+                    .max(out[y * IMG_SIZE + (x + 1)]);
+                thickened[y * IMG_SIZE + x] = c.max(cross * 0.65);
+            }
+        }
+        out = thickened;
+    }
+
     out
 }
 
@@ -72,13 +101,11 @@ pub struct CharBox {
 }
 
 /// Adaptive integral-image thresholding + connected-component bounding-box segmentation.
-/// Expects grayscale pixels in [0.0, 1.0] where dark ink has lower values than bright paper.
 pub fn segment_characters(gray: &[f32], w: usize, h: usize) -> Vec<CharBox> {
     if w == 0 || h == 0 || gray.len() != w * h {
         return Vec::new();
     }
 
-    // Build integral image for fast local mean thresholding
     let stride = w + 1;
     let mut integral = vec![0.0f64; (h + 1) * stride];
     for y in 0..h {
@@ -103,14 +130,12 @@ pub fn segment_characters(gray: &[f32], w: usize, h: usize) -> Vec<CharBox> {
                 - integral[y1 * stride + x0]
                 + integral[y0 * stride + x0];
             let local_mean = (sum / area) as f32;
-            // Ink pixel if significantly darker than local background
             if gray[y * w + x] < (local_mean - 0.12).max(0.05) {
                 binary[y * w + x] = 1;
             }
         }
     }
 
-    // Connected components via BFS
     let mut visited = vec![false; w * h];
     let mut raw_boxes: Vec<(usize, usize, usize, usize)> = Vec::new();
     let mut queue = Vec::new();
@@ -150,8 +175,46 @@ pub fn segment_characters(gray: &[f32], w: usize, h: usize) -> Vec<CharBox> {
 
                 let bw = max_x - min_x + 1;
                 let bh = max_y - min_y + 1;
-                if bw >= 3 && bh >= 6 && bw * bh >= 20 {
+                if bw >= 3 && bh >= 4 && bw * bh >= 16 {
                     raw_boxes.push((min_x, min_y, bw, bh));
+                }
+            }
+        }
+    }
+
+    // Merge vertically aligned multi-part characters (?, !, i, j, :, ;)
+    let mut merged = true;
+    while merged {
+        merged = false;
+        'outer: for i in 0..raw_boxes.len() {
+            for j in (i + 1)..raw_boxes.len() {
+                let (x1, y1, w1, h1) = raw_boxes[i];
+                let (x2, y2, w2, h2) = raw_boxes[j];
+
+                let cx1 = x1 as f32 + w1 as f32 * 0.5;
+                let cx2 = x2 as f32 + w2 as f32 * 0.5;
+                let max_w = w1.max(w2) as f32;
+
+                // Horizontally overlapping or aligned centers (e.g., dot under '?' or '!')
+                let horiz_aligned = (cx1 - cx2).abs() <= max_w * 0.65;
+                let top = y1.min(y2);
+                let bottom = (y1 + h1).max(y2 + h2);
+                let vertical_gap = if y1 + h1 < y2 {
+                    y2 - (y1 + h1)
+                } else if y2 + h2 < y1 {
+                    y1 - (y2 + h2)
+                } else {
+                    0
+                };
+                let one_is_small = (w1 <= 24 && h1 <= 24) || (w2 <= 24 && h2 <= 24);
+
+                if horiz_aligned && one_is_small && vertical_gap <= h1.max(h2) {
+                    let left = x1.min(x2);
+                    let right = (x1 + w1).max(x2 + w2);
+                    raw_boxes[i] = (left, top, right - left, bottom - top);
+                    raw_boxes.remove(j);
+                    merged = true;
+                    break 'outer;
                 }
             }
         }
@@ -174,7 +237,6 @@ pub fn segment_characters(gray: &[f32], w: usize, h: usize) -> Vec<CharBox> {
             for yy in 0..bh {
                 for xx in 0..bw {
                     let px = gray[(by + yy) * w + (bx + xx)];
-                    // Invert so ink is bright [0..1] on dark background, matching EMNIST
                     crop[yy * bw + xx] = (1.0 - px).clamp(0.0, 1.0);
                 }
             }
@@ -247,10 +309,11 @@ impl OcrNet {
         self.fc2.forward(x)
     }
 
+    /// Runs inference in evaluation mode (.valid()) so BatchNorm uses learned stats and Dropout is disabled.
     pub fn predict_patch(&self, patch: &[f32], device: &Device) -> (char, f32) {
         let data = TensorData::new(patch.to_vec(), [1, 1, IMG_SIZE, IMG_SIZE]);
         let input = Tensor::<4>::from_data(data, device);
-        let logits = self.forward(input);
+        let logits = self.valid().forward(input);
         let probs = burn::tensor::activation::softmax(logits, 1);
         let values: Vec<f32> = probs.into_data().try_to_vec().unwrap();
 
