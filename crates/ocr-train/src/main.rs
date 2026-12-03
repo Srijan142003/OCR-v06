@@ -702,7 +702,7 @@ fn main() {
                 let flat_imgs1: Vec<f32> = imgs1.into_iter().flatten().collect();
 
                 let m0 = model.clone();
-                let m1 = model.clone().to_device(&devices[1]).set_require_grad(true);
+                let m1 = model.clone().fork(&devices[1]).set_require_grad(true);
                 let d0 = &devices[0];
                 let d1 = &devices[1];
 
