@@ -23,29 +23,27 @@ pub fn idx_to_char(idx: usize) -> char {
     CHARSET.get(idx).map(|&b| b as char).unwrap_or('?')
 }
 
-/// Aspect-preserving resize + center padding + stroke-thickness matching into IMG_SIZE x IMG_SIZE.
+/// EMNIST-matched normalization: aspect-preserving resize into 22x22,
+/// 3x3 Gaussian anti-aliasing, and Center-of-Mass alignment inside 32x32.
 pub fn normalize_patch(src: &[f32], src_w: usize, src_h: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; IMG_SIZE * IMG_SIZE];
     if src_w == 0 || src_h == 0 {
         return out;
     }
 
-    let inner = (IMG_SIZE - 8) as f32;
+    let inner = 22.0f32;
     let max_dim = src_w.max(src_h) as f32;
     let scale = inner / max_dim;
-    let dst_w = ((src_w as f32 * scale).round() as usize).clamp(1, IMG_SIZE - 4);
-    let dst_h = ((src_h as f32 * scale).round() as usize).clamp(1, IMG_SIZE - 4);
-    let off_x = (IMG_SIZE - dst_w) / 2;
-    let off_y = (IMG_SIZE - dst_h) / 2;
+    let dst_w = ((src_w as f32 * scale).round() as usize).clamp(1, 24);
+    let dst_h = ((src_h as f32 * scale).round() as usize).clamp(1, 24);
 
-    // Area-max pooling when downsampling large canvas strokes so thin lines don't vanish
     let step_x = (src_w as f32 / dst_w as f32).max(1.0);
     let step_y = (src_h as f32 / dst_h as f32).max(1.0);
 
+    let mut scaled = vec![0.0f32; dst_w * dst_h];
     for y in 0..dst_h {
         let sy0 = ((y as f32 * step_y).floor() as usize).min(src_h - 1);
         let sy1 = (((y + 1) as f32 * step_y).ceil() as usize).clamp(sy0 + 1, src_h);
-
         for x in 0..dst_w {
             let sx0 = ((x as f32 * step_x).floor() as usize).min(src_w - 1);
             let sx1 = (((x + 1) as f32 * step_x).ceil() as usize).clamp(sx0 + 1, src_w);
@@ -61,34 +59,82 @@ pub fn normalize_patch(src: &[f32], src_w: usize, src_h: usize) -> Vec<f32> {
                     cnt += 1.0;
                 }
             }
-            // Blend peak and area average to preserve stroke weight cleanly
-            let val = if max_dim > 40.0 {
-                0.75 * max_v + 0.25 * (sum_v / cnt)
+            let val = if max_dim > 36.0 {
+                0.65 * max_v + 0.35 * (sum_v / cnt)
             } else {
                 sum_v / cnt
             };
-            out[(off_y + y) * IMG_SIZE + (off_x + x)] = val.clamp(0.0, 1.0);
+            scaled[y * dst_w + x] = val.clamp(0.0, 1.0);
         }
     }
 
-    // Light 3x3 soft dilation + anti-aliasing when downscaled from high-res canvas/photo
-    // so stroke width matches EMNIST (~2.5-3.5px thick)
-    if max_dim > 48.0 {
-        let mut thickened = out.clone();
-        for y in 1..(IMG_SIZE - 1) {
-            for x in 1..(IMG_SIZE - 1) {
-                let c = out[y * IMG_SIZE + x];
-                let cross = out[(y - 1) * IMG_SIZE + x]
-                    .max(out[(y + 1) * IMG_SIZE + x])
-                    .max(out[y * IMG_SIZE + (x - 1)])
-                    .max(out[y * IMG_SIZE + (x + 1)]);
-                thickened[y * IMG_SIZE + x] = c.max(cross * 0.65);
+    // Place initially centered in 32x32
+    let mut canvas = vec![0.0f32; IMG_SIZE * IMG_SIZE];
+    let off_x = (IMG_SIZE - dst_w) / 2;
+    let off_y = (IMG_SIZE - dst_h) / 2;
+    for y in 0..dst_h {
+        for x in 0..dst_w {
+            canvas[(off_y + y) * IMG_SIZE + (off_x + x)] = scaled[y * dst_w + x];
+        }
+    }
+
+    // Apply 3x3 Gaussian blur ([1,2,1; 2,4,2; 1,2,1] / 16) to match EMNIST stroke softness
+    let mut blurred = vec![0.0f32; IMG_SIZE * IMG_SIZE];
+    let k = [1.0f32, 2.0, 1.0, 2.0, 4.0, 2.0, 1.0, 2.0, 1.0];
+    for y in 1..(IMG_SIZE - 1) {
+        for x in 1..(IMG_SIZE - 1) {
+            let mut acc = 0.0f32;
+            let mut ki = 0;
+            for dy in -1isize..=1 {
+                for dx in -1isize..=1 {
+                    let v = canvas[(y as isize + dy) as usize * IMG_SIZE + (x as isize + dx) as usize];
+                    acc += v * k[ki];
+                    ki += 1;
+                }
+            }
+            blurred[y * IMG_SIZE + x] = (acc / 16.0).min(1.0);
+        }
+    }
+
+    // Re-normalize peak intensity to [0, 1] and shift by Center of Mass (like MNIST/EMNIST)
+    let peak = blurred.iter().cloned().fold(0.0f32, f32::max);
+    if peak > 1e-4 {
+        for v in &mut blurred {
+            *v /= peak;
+        }
+    }
+
+    let mut mass = 0.0f32;
+    let mut cx = 0.0f32;
+    let mut cy = 0.0f32;
+    for y in 0..IMG_SIZE {
+        for x in 0..IMG_SIZE {
+            let w = blurred[y * IMG_SIZE + x];
+            mass += w;
+            cx += x as f32 * w;
+            cy += y as f32 * w;
+        }
+    }
+
+    if mass > 1e-4 {
+        let shift_x = ((IMG_SIZE as f32 * 0.5) - (cx / mass)).round() as isize;
+        let shift_y = ((IMG_SIZE as f32 * 0.5) - (cy / mass)).round() as isize;
+        let shift_x = shift_x.clamp(-4, 4);
+        let shift_y = shift_y.clamp(-4, 4);
+
+        for y in 0..IMG_SIZE {
+            for x in 0..IMG_SIZE {
+                let sy = y as isize - shift_y;
+                let sx = x as isize - shift_x;
+                if sx >= 0 && sx < IMG_SIZE as isize && sy >= 0 && sy < IMG_SIZE as isize {
+                    out[y * IMG_SIZE + x] = blurred[sy as usize * IMG_SIZE + sx as usize];
+                }
             }
         }
-        out = thickened;
+        out
+    } else {
+        blurred
     }
-
-    out
 }
 
 #[derive(Clone, Debug)]
@@ -195,7 +241,6 @@ pub fn segment_characters(gray: &[f32], w: usize, h: usize) -> Vec<CharBox> {
                 let cx2 = x2 as f32 + w2 as f32 * 0.5;
                 let max_w = w1.max(w2) as f32;
 
-                // Horizontally overlapping or aligned centers (e.g., dot under '?' or '!')
                 let horiz_aligned = (cx1 - cx2).abs() <= max_w * 0.65;
                 let top = y1.min(y2);
                 let bottom = (y1 + h1).max(y2 + h2);
@@ -220,7 +265,6 @@ pub fn segment_characters(gray: &[f32], w: usize, h: usize) -> Vec<CharBox> {
         }
     }
 
-    // Sort left-to-right (with line grouping tolerance)
     raw_boxes.sort_by(|a, b| {
         let same_line = (a.1 as isize - b.1 as isize).abs() < (a.3.max(b.3) as isize / 2);
         if same_line {
@@ -309,7 +353,6 @@ impl OcrNet {
         self.fc2.forward(x)
     }
 
-    /// Runs inference in evaluation mode (.valid()) so BatchNorm uses learned stats and Dropout is disabled.
     pub fn predict_patch(&self, patch: &[f32], device: &Device) -> (char, f32) {
         let data = TensorData::new(patch.to_vec(), [1, 1, IMG_SIZE, IMG_SIZE]);
         let input = Tensor::<4>::from_data(data, device);
