@@ -3,25 +3,28 @@ use std::{
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
+    thread,
 };
 
 use burn::{
-    module::Module,
+    module::{Module, ModuleVisitor, ParamId},
     nn::loss::CrossEntropyLossConfig,
     optim::{AdamWConfig, GradientsParams},
     store::{BurnpackStore, ModuleSnapshot},
-    tensor::{Device, Int, Tensor, TensorData},
+    tensor::{Device, Int, Tensor, TensorData, backend::AutodiffBackend},
 };
 use ocr_core::{IMG_SIZE, NUM_CLASSES, OcrNet, char_to_idx, normalize_patch};
 use rayon::prelude::*;
 
+type TrainBackend = <ocr_core::Backend as burn::tensor::backend::Backend>::InnerBackend;
+type AdBackend = ocr_core::Backend;
+
 #[derive(Clone)]
 struct Sample {
-    pixels: Vec<f32>, // 32x32 normalized
+    pixels: Vec<f32>,
     label: usize,
 }
 
-/// Fast deterministic PRNG (Xorshift64) for thread-safe Rayon augmentation
 struct Rng(u64);
 
 impl Rng {
@@ -47,7 +50,6 @@ impl Rng {
     }
 }
 
-/// Draws a soft anti-aliased quadratic Bézier curve onto a 32x32 canvas
 fn draw_quad_curve(
     canvas: &mut [f32],
     x0: f32,
@@ -84,7 +86,6 @@ fn draw_quad_curve(
     }
 }
 
-/// Draws a soft anti-aliased line with subtle handwriting bend
 fn draw_hand_line(
     canvas: &mut [f32],
     rng: &mut Rng,
@@ -99,12 +100,10 @@ fn draw_hand_line(
     draw_quad_curve(canvas, x0, y0, mx, my, x1, y1, radius);
 }
 
-/// Draws a soft dot/circle onto a 32x32 canvas
 fn draw_dot(canvas: &mut [f32], cx: f32, cy: f32, radius: f32) {
     draw_quad_curve(canvas, cx, cy, cx, cy, cx, cy, radius);
 }
 
-/// Generates EMNIST-matched synthetic handwriting samples for all 17 punctuation & math symbols
 fn generate_symbol_samples(per_symbol: usize) -> Vec<Sample> {
     let symbols: &[u8] = b"+-*/=()[]{}.,:;!?";
     symbols
@@ -129,175 +128,56 @@ fn generate_symbol_samples(per_symbol: usize) -> Vec<Sample> {
                             draw_hand_line(&mut canvas, &mut rng, cx - span_h, cy + dy1, cx + span_h, cy + dy2, r);
                         }
                         b'-' => {
-                            let (x0, y0, x1, y1) = (
-                                6.5 + rng.jitter(),
-                                16.0 + rng.jitter(),
-                                25.5 + rng.jitter(),
-                                16.0 + rng.jitter(),
-                            );
+                            let (x0, y0, x1, y1) = (6.5 + rng.jitter(), 16.0 + rng.jitter(), 25.5 + rng.jitter(), 16.0 + rng.jitter());
                             draw_hand_line(&mut canvas, &mut rng, x0, y0, x1, y1, r);
                         }
                         b'*' => {
-                            let (x0, y0, x1, y1) = (
-                                16.0 + rng.jitter(),
-                                7.0 + rng.jitter(),
-                                16.0 + rng.jitter(),
-                                25.0 + rng.jitter(),
-                            );
+                            let (x0, y0, x1, y1) = (16.0 + rng.jitter(), 7.0 + rng.jitter(), 16.0 + rng.jitter(), 25.0 + rng.jitter());
                             draw_hand_line(&mut canvas, &mut rng, x0, y0, x1, y1, r * 0.9);
-                            let (x0, y0, x1, y1) = (
-                                8.0 + rng.jitter(),
-                                11.0 + rng.jitter(),
-                                24.0 + rng.jitter(),
-                                21.0 + rng.jitter(),
-                            );
+                            let (x0, y0, x1, y1) = (8.0 + rng.jitter(), 11.0 + rng.jitter(), 24.0 + rng.jitter(), 21.0 + rng.jitter());
                             draw_hand_line(&mut canvas, &mut rng, x0, y0, x1, y1, r * 0.9);
-                            let (x0, y0, x1, y1) = (
-                                24.0 + rng.jitter(),
-                                11.0 + rng.jitter(),
-                                8.0 + rng.jitter(),
-                                21.0 + rng.jitter(),
-                            );
+                            let (x0, y0, x1, y1) = (24.0 + rng.jitter(), 11.0 + rng.jitter(), 8.0 + rng.jitter(), 21.0 + rng.jitter());
                             draw_hand_line(&mut canvas, &mut rng, x0, y0, x1, y1, r * 0.9);
                         }
                         b'/' => {
-                            let (x0, y0, x1, y1) = (
-                                23.0 + rng.jitter(),
-                                6.0 + rng.jitter(),
-                                9.0 + rng.jitter(),
-                                26.0 + rng.jitter(),
-                            );
+                            let (x0, y0, x1, y1) = (23.0 + rng.jitter(), 6.0 + rng.jitter(), 9.0 + rng.jitter(), 26.0 + rng.jitter());
                             draw_hand_line(&mut canvas, &mut rng, x0, y0, x1, y1, r);
                         }
                         b'=' => {
-                            let (x0, y0, x1, y1) = (
-                                7.0 + rng.jitter(),
-                                12.0 + rng.jitter(),
-                                25.0 + rng.jitter(),
-                                12.0 + rng.jitter(),
-                            );
+                            let (x0, y0, x1, y1) = (7.0 + rng.jitter(), 12.0 + rng.jitter(), 25.0 + rng.jitter(), 12.0 + rng.jitter());
                             draw_hand_line(&mut canvas, &mut rng, x0, y0, x1, y1, r);
-                            let (x0, y0, x1, y1) = (
-                                7.0 + rng.jitter(),
-                                20.0 + rng.jitter(),
-                                25.0 + rng.jitter(),
-                                20.0 + rng.jitter(),
-                            );
+                            let (x0, y0, x1, y1) = (7.0 + rng.jitter(), 20.0 + rng.jitter(), 25.0 + rng.jitter(), 20.0 + rng.jitter());
                             draw_hand_line(&mut canvas, &mut rng, x0, y0, x1, y1, r);
                         }
                         b'(' => {
-                            draw_quad_curve(
-                                &mut canvas,
-                                20.0 + rng.jitter(),
-                                6.0 + rng.jitter(),
-                                11.0 + rng.jitter(),
-                                16.0 + rng.jitter(),
-                                20.0 + rng.jitter(),
-                                26.0 + rng.jitter(),
-                                r,
-                            );
+                            draw_quad_curve(&mut canvas, 20.0 + rng.jitter(), 6.0 + rng.jitter(), 11.0 + rng.jitter(), 16.0 + rng.jitter(), 20.0 + rng.jitter(), 26.0 + rng.jitter(), r);
                         }
                         b')' => {
-                            draw_quad_curve(
-                                &mut canvas,
-                                12.0 + rng.jitter(),
-                                6.0 + rng.jitter(),
-                                21.0 + rng.jitter(),
-                                16.0 + rng.jitter(),
-                                12.0 + rng.jitter(),
-                                26.0 + rng.jitter(),
-                                r,
-                            );
+                            draw_quad_curve(&mut canvas, 12.0 + rng.jitter(), 6.0 + rng.jitter(), 21.0 + rng.jitter(), 16.0 + rng.jitter(), 12.0 + rng.jitter(), 26.0 + rng.jitter(), r);
                         }
                         b'[' => {
-                            let (x0, y0, x1, y1) = (
-                                19.0 + rng.jitter(),
-                                6.0 + rng.jitter(),
-                                13.0 + rng.jitter(),
-                                6.0 + rng.jitter(),
-                            );
+                            let (x0, y0, x1, y1) = (19.0 + rng.jitter(), 6.0 + rng.jitter(), 13.0 + rng.jitter(), 6.0 + rng.jitter());
                             draw_hand_line(&mut canvas, &mut rng, x0, y0, x1, y1, r);
-                            let (x0, y0, x1, y1) = (
-                                13.0 + rng.jitter(),
-                                6.0 + rng.jitter(),
-                                13.0 + rng.jitter(),
-                                26.0 + rng.jitter(),
-                            );
+                            let (x0, y0, x1, y1) = (13.0 + rng.jitter(), 6.0 + rng.jitter(), 13.0 + rng.jitter(), 26.0 + rng.jitter());
                             draw_hand_line(&mut canvas, &mut rng, x0, y0, x1, y1, r);
-                            let (x0, y0, x1, y1) = (
-                                13.0 + rng.jitter(),
-                                26.0 + rng.jitter(),
-                                19.0 + rng.jitter(),
-                                26.0 + rng.jitter(),
-                            );
+                            let (x0, y0, x1, y1) = (13.0 + rng.jitter(), 26.0 + rng.jitter(), 19.0 + rng.jitter(), 26.0 + rng.jitter());
                             draw_hand_line(&mut canvas, &mut rng, x0, y0, x1, y1, r);
                         }
                         b']' => {
-                            let (x0, y0, x1, y1) = (
-                                13.0 + rng.jitter(),
-                                6.0 + rng.jitter(),
-                                19.0 + rng.jitter(),
-                                6.0 + rng.jitter(),
-                            );
+                            let (x0, y0, x1, y1) = (13.0 + rng.jitter(), 6.0 + rng.jitter(), 19.0 + rng.jitter(), 6.0 + rng.jitter());
                             draw_hand_line(&mut canvas, &mut rng, x0, y0, x1, y1, r);
-                            let (x0, y0, x1, y1) = (
-                                19.0 + rng.jitter(),
-                                6.0 + rng.jitter(),
-                                19.0 + rng.jitter(),
-                                26.0 + rng.jitter(),
-                            );
+                            let (x0, y0, x1, y1) = (19.0 + rng.jitter(), 6.0 + rng.jitter(), 19.0 + rng.jitter(), 26.0 + rng.jitter());
                             draw_hand_line(&mut canvas, &mut rng, x0, y0, x1, y1, r);
-                            let (x0, y0, x1, y1) = (
-                                19.0 + rng.jitter(),
-                                26.0 + rng.jitter(),
-                                13.0 + rng.jitter(),
-                                26.0 + rng.jitter(),
-                            );
+                            let (x0, y0, x1, y1) = (19.0 + rng.jitter(), 26.0 + rng.jitter(), 13.0 + rng.jitter(), 26.0 + rng.jitter());
                             draw_hand_line(&mut canvas, &mut rng, x0, y0, x1, y1, r);
                         }
                         b'{' => {
-                            draw_quad_curve(
-                                &mut canvas,
-                                20.0 + rng.jitter(),
-                                6.0 + rng.jitter(),
-                                14.0 + rng.jitter(),
-                                9.0 + rng.jitter(),
-                                13.0 + rng.jitter(),
-                                16.0 + rng.jitter(),
-                                r,
-                            );
-                            draw_quad_curve(
-                                &mut canvas,
-                                13.0 + rng.jitter(),
-                                16.0 + rng.jitter(),
-                                14.0 + rng.jitter(),
-                                23.0 + rng.jitter(),
-                                20.0 + rng.jitter(),
-                                26.0 + rng.jitter(),
-                                r,
-                            );
+                            draw_quad_curve(&mut canvas, 20.0 + rng.jitter(), 6.0 + rng.jitter(), 14.0 + rng.jitter(), 9.0 + rng.jitter(), 13.0 + rng.jitter(), 16.0 + rng.jitter(), r);
+                            draw_quad_curve(&mut canvas, 13.0 + rng.jitter(), 16.0 + rng.jitter(), 14.0 + rng.jitter(), 23.0 + rng.jitter(), 20.0 + rng.jitter(), 26.0 + rng.jitter(), r);
                         }
                         b'}' => {
-                            draw_quad_curve(
-                                &mut canvas,
-                                12.0 + rng.jitter(),
-                                6.0 + rng.jitter(),
-                                18.0 + rng.jitter(),
-                                9.0 + rng.jitter(),
-                                19.0 + rng.jitter(),
-                                16.0 + rng.jitter(),
-                                r,
-                            );
-                            draw_quad_curve(
-                                &mut canvas,
-                                19.0 + rng.jitter(),
-                                16.0 + rng.jitter(),
-                                18.0 + rng.jitter(),
-                                23.0 + rng.jitter(),
-                                12.0 + rng.jitter(),
-                                26.0 + rng.jitter(),
-                                r,
-                            );
+                            draw_quad_curve(&mut canvas, 12.0 + rng.jitter(), 6.0 + rng.jitter(), 18.0 + rng.jitter(), 9.0 + rng.jitter(), 19.0 + rng.jitter(), 16.0 + rng.jitter(), r);
+                            draw_quad_curve(&mut canvas, 19.0 + rng.jitter(), 16.0 + rng.jitter(), 18.0 + rng.jitter(), 23.0 + rng.jitter(), 12.0 + rng.jitter(), 26.0 + rng.jitter(), r);
                         }
                         b'.' => {
                             let (cx, cy) = (16.0 + rng.jitter(), 22.0 + rng.jitter());
@@ -306,16 +186,7 @@ fn generate_symbol_samples(per_symbol: usize) -> Vec<Sample> {
                         b',' => {
                             let (cx, cy) = (16.0 + rng.jitter(), 20.0 + rng.jitter());
                             draw_dot(&mut canvas, cx, cy, r + 0.5);
-                            draw_quad_curve(
-                                &mut canvas,
-                                cx,
-                                cy,
-                                cx - 1.0,
-                                cy + 3.5,
-                                cx - 3.0 + rng.jitter(),
-                                cy + 6.5,
-                                r * 0.85,
-                            );
+                            draw_quad_curve(&mut canvas, cx, cy, cx - 1.0, cy + 3.5, cx - 3.0 + rng.jitter(), cy + 6.5, r * 0.85);
                         }
                         b':' => {
                             let (cx, cy) = (16.0 + rng.jitter(), 11.0 + rng.jitter());
@@ -328,49 +199,17 @@ fn generate_symbol_samples(per_symbol: usize) -> Vec<Sample> {
                             draw_dot(&mut canvas, cx, cy, r + 0.5);
                             let (cx2, cy2) = (16.0 + rng.jitter(), 20.0 + rng.jitter());
                             draw_dot(&mut canvas, cx2, cy2, r + 0.5);
-                            draw_quad_curve(
-                                &mut canvas,
-                                cx2,
-                                cy2,
-                                cx2 - 1.0,
-                                cy2 + 3.5,
-                                cx2 - 3.0 + rng.jitter(),
-                                cy2 + 6.5,
-                                r * 0.85,
-                            );
+                            draw_quad_curve(&mut canvas, cx2, cy2, cx2 - 1.0, cy2 + 3.5, cx2 - 3.0 + rng.jitter(), cy2 + 6.5, r * 0.85);
                         }
                         b'!' => {
-                            let (x0, y0, x1, y1) = (
-                                16.0 + rng.jitter(),
-                                6.0 + rng.jitter(),
-                                16.0 + rng.jitter(),
-                                19.0 + rng.jitter(),
-                            );
+                            let (x0, y0, x1, y1) = (16.0 + rng.jitter(), 6.0 + rng.jitter(), 16.0 + rng.jitter(), 19.0 + rng.jitter());
                             draw_hand_line(&mut canvas, &mut rng, x0, y0, x1, y1, r);
                             let (cx, cy) = (16.0 + rng.jitter(), 25.0 + rng.jitter());
                             draw_dot(&mut canvas, cx, cy, r + 0.5);
                         }
                         b'?' => {
-                            draw_quad_curve(
-                                &mut canvas,
-                                11.0 + rng.jitter(),
-                                10.0 + rng.jitter(),
-                                16.0 + rng.jitter(),
-                                4.5 + rng.jitter(),
-                                21.0 + rng.jitter(),
-                                10.0 + rng.jitter(),
-                                r,
-                            );
-                            draw_quad_curve(
-                                &mut canvas,
-                                21.0 + rng.jitter(),
-                                10.0 + rng.jitter(),
-                                19.0 + rng.jitter(),
-                                15.0 + rng.jitter(),
-                                16.0 + rng.jitter(),
-                                19.0 + rng.jitter(),
-                                r,
-                            );
+                            draw_quad_curve(&mut canvas, 11.0 + rng.jitter(), 10.0 + rng.jitter(), 16.0 + rng.jitter(), 4.5 + rng.jitter(), 21.0 + rng.jitter(), 10.0 + rng.jitter(), r);
+                            draw_quad_curve(&mut canvas, 21.0 + rng.jitter(), 10.0 + rng.jitter(), 19.0 + rng.jitter(), 15.0 + rng.jitter(), 16.0 + rng.jitter(), 19.0 + rng.jitter(), r);
                             let (cx, cy) = (16.0 + rng.jitter(), 25.0 + rng.jitter());
                             draw_dot(&mut canvas, cx, cy, r + 0.5);
                         }
@@ -387,7 +226,6 @@ fn generate_symbol_samples(per_symbol: usize) -> Vec<Sample> {
         .collect()
 }
 
-/// Applies random rotation, shear, scale, morphological stroke thickness jitter, and pixel noise.
 fn augment_patch(src: &[f32], seed: u64) -> Vec<f32> {
     let mut rng = Rng::new(seed);
     let angle = rng.range(-0.26, 0.26);
@@ -454,7 +292,6 @@ fn augment_patch(src: &[f32], seed: u64) -> Vec<f32> {
     out
 }
 
-/// Loads uncompressed EMNIST IDX3 images + IDX1 labels (with EMNIST transpose fix)
 fn load_emnist_idx(images_path: &Path, labels_path: &Path, ascii_map: &[u8]) -> Vec<Sample> {
     let mut img_buf = Vec::new();
     let mut lbl_buf = Vec::new();
@@ -502,6 +339,83 @@ fn emnist_byclass_map() -> Vec<u8> {
     map
 }
 
+/// Collects ParamIds in deterministic module traversal order
+struct ParamIdCollector {
+    ids: Vec<ParamId>,
+}
+
+impl ModuleVisitor<AdBackend> for ParamIdCollector {
+    fn visit_float<const D: usize>(&mut self, id: ParamId, _tensor: &Tensor<D>) {
+        self.ids.push(id);
+    }
+}
+
+/// Extracts raw leaf gradients from a device replica's autodiff graph by tensor reference,
+/// bypassing ParamId lookup so forked/cloned replicas on secondary GPUs never panic.
+struct LeafGradExtractor<'a> {
+    grads: &'a mut <AdBackend as AutodiffBackend>::Gradients,
+    primary_ids: &'a [ParamId],
+    primary_device: &'a Device,
+    out: GradientsParams,
+    cursor: usize,
+}
+
+impl<'a> ModuleVisitor<AdBackend> for LeafGradExtractor<'a> {
+    fn visit_float<const D: usize>(&mut self, _id: ParamId, tensor: &Tensor<D>) {
+        let primary_id = self.primary_ids[self.cursor];
+        self.cursor += 1;
+        if let Some(g) = self.grads.remove::<TrainBackend, D>(tensor) {
+            let g_primary = Tensor::<D>::from_inner(g).to_device(self.primary_device).inner();
+            self.out.register::<TrainBackend, D>(primary_id, g_primary);
+        }
+    }
+}
+
+/// Averages two GradientsParams aligned to `primary_ids` on `primary_device`
+struct GradAverager<'a> {
+    g0: GradientsParams,
+    g1: GradientsParams,
+    out: GradientsParams,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> ModuleVisitor<AdBackend> for GradAverager<'a> {
+    fn visit_float<const D: usize>(&mut self, id: ParamId, _tensor: &Tensor<D>) {
+        match (
+            self.g0.remove::<TrainBackend, D>(id),
+            self.g1.remove::<TrainBackend, D>(id),
+        ) {
+            (Some(a), Some(b)) => {
+                let avg = (a + b) * 0.5;
+                self.out.register::<TrainBackend, D>(id, avg);
+            }
+            (Some(a), None) => self.out.register::<TrainBackend, D>(id, a),
+            (None, Some(b)) => self.out.register::<TrainBackend, D>(id, b),
+            (None, None) => {}
+        }
+    }
+}
+
+#[cfg(feature = "train-cuda")]
+fn detect_cuda_gpu_count() -> usize {
+    if let Ok(output) = std::process::Command::new("nvidia-smi")
+        .arg("--query-gpu=name")
+        .arg("--format=csv,noheader")
+        .output()
+    {
+        if output.status.success() {
+            let count = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count();
+            if count >= 2 {
+                return 2;
+            }
+        }
+    }
+    1
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let data_dir = args
@@ -523,12 +437,18 @@ fn main() {
     fs::create_dir_all(&output_dir).unwrap();
 
     #[cfg(feature = "train-cuda")]
-    let device = Device::cuda(0).autodiff();
+    let devices: Vec<Device> = (0..detect_cuda_gpu_count())
+        .map(|id| Device::cuda(id).autodiff())
+        .collect();
     #[cfg(not(feature = "train-cuda"))]
-    let device = Device::flex().autodiff();
+    let devices: Vec<Device> = vec![Device::flex().autodiff()];
 
+    let num_gpus = devices.len();
     let batch_size: usize = 512;
-    println!("Initializing OCR-v06 training on {:?} (batch = {})", device, batch_size);
+    println!(
+        "Initializing OCR-v06 training across {} device(s): {:?} (global batch = {})",
+        num_gpus, devices, batch_size
+    );
     let map = emnist_byclass_map();
 
     let mut train_samples = load_emnist_idx(
@@ -554,11 +474,11 @@ fn main() {
         NUM_CLASSES
     );
 
-    let mut model = OcrNet::new(&device);
+    let mut model = OcrNet::new(&devices[0]);
     let mut optim = AdamWConfig::new().with_weight_decay(1e-2).init();
     let criterion = CrossEntropyLossConfig::new()
         .with_smoothing(Some(0.05))
-        .init(&device);
+        .init(&devices[0]);
 
     let mut best_val_acc = 0.0f32;
     let mut indices: Vec<usize> = (0..train_samples.len()).collect();
@@ -589,20 +509,85 @@ fn main() {
                     )
                 })
                 .unzip();
-            let flat_imgs: Vec<f32> = imgs.into_iter().flatten().collect();
 
-            let x = Tensor::<4>::from_data(TensorData::new(flat_imgs, [b, 1, IMG_SIZE, IMG_SIZE]), &device);
-            let y = Tensor::<1, Int>::from_data(TensorData::new(lbls, [b]), &device);
+            if num_gpus == 2 && b >= 2 {
+                let half = b / 2;
+                let flat0: Vec<f32> = imgs[..half].iter().flatten().copied().collect();
+                let flat1: Vec<f32> = imgs[half..].iter().flatten().copied().collect();
+                let lbls0 = lbls[..half].to_vec();
+                let lbls1 = lbls[half..].to_vec();
 
-            let logits = model.forward(x);
-            let loss = criterion.forward(logits, y);
-            let loss_val: f32 = loss.clone().into_scalar();
+                let mut id_col = ParamIdCollector { ids: Vec::new() };
+                model.visit(&mut id_col);
+                let primary_ids = id_col.ids;
 
-            let grads = loss.backward();
-            let grads_params = GradientsParams::from_grads(grads, &model);
-            model = optim.step(lr, model, grads_params);
+                let m0 = model.clone();
+                let m1 = model.clone().fork(&devices[1]).set_require_grad(true);
+                let d0 = &devices[0];
+                let d1 = &devices[1];
 
-            train_loss_sum += loss_val;
+                let ((l0, g0), (l1, g1)) = thread::scope(|s| {
+                    let h0 = s.spawn(|| {
+                        let x0 = Tensor::<4>::from_data(TensorData::new(flat0, [half, 1, IMG_SIZE, IMG_SIZE]), d0);
+                        let y0 = Tensor::<1, Int>::from_data(TensorData::new(lbls0, [half]), d0);
+                        let loss0 = criterion.forward(m0.forward(x0), y0);
+                        let lv0: f32 = loss0.clone().into_scalar();
+                        let mut grads0 = loss0.backward();
+                        let mut ext0 = LeafGradExtractor {
+                            grads: &mut grads0,
+                            primary_ids: &primary_ids,
+                            primary_device: d0,
+                            out: GradientsParams::new(),
+                            cursor: 0,
+                        };
+                        m0.visit(&mut ext0);
+                        (lv0, ext0.out)
+                    });
+                    let h1 = s.spawn(|| {
+                        let b1 = b - half;
+                        let crit1 = CrossEntropyLossConfig::new().with_smoothing(Some(0.05)).init(d1);
+                        let x1 = Tensor::<4>::from_data(TensorData::new(flat1, [b1, 1, IMG_SIZE, IMG_SIZE]), d1);
+                        let y1 = Tensor::<1, Int>::from_data(TensorData::new(lbls1, [b1]), d1);
+                        let loss1 = crit1.forward(m1.forward(x1), y1);
+                        let lv1: f32 = loss1.clone().into_scalar();
+                        let mut grads1 = loss1.backward();
+                        let mut ext1 = LeafGradExtractor {
+                            grads: &mut grads1,
+                            primary_ids: &primary_ids,
+                            primary_device: d0,
+                            out: GradientsParams::new(),
+                            cursor: 0,
+                        };
+                        m1.visit(&mut ext1);
+                        (lv1, ext1.out)
+                    });
+                    (h0.join().unwrap(), h1.join().unwrap())
+                });
+
+                let mut avg = GradAverager {
+                    g0,
+                    g1,
+                    out: GradientsParams::new(),
+                    _phantom: std::marker::PhantomData,
+                };
+                model.visit(&mut avg);
+                model = optim.step(lr, model, avg.out);
+                train_loss_sum += 0.5 * (l0 + l1);
+            } else {
+                let flat_imgs: Vec<f32> = imgs.into_iter().flatten().collect();
+                let x = Tensor::<4>::from_data(TensorData::new(flat_imgs, [b, 1, IMG_SIZE, IMG_SIZE]), &devices[0]);
+                let y = Tensor::<1, Int>::from_data(TensorData::new(lbls, [b]), &devices[0]);
+
+                let logits = model.forward(x);
+                let loss = criterion.forward(logits, y);
+                let loss_val: f32 = loss.clone().into_scalar();
+
+                let grads = loss.backward();
+                let grads_params = GradientsParams::from_grads(grads, &model);
+                model = optim.step(lr, model, grads_params);
+                train_loss_sum += loss_val;
+            }
+
             steps += 1;
         }
 
@@ -612,7 +597,7 @@ fn main() {
             let batch_imgs: Vec<f32> = chunk.iter().flat_map(|s| s.pixels.clone()).collect();
             let x = Tensor::<4>::from_data(
                 TensorData::new(batch_imgs, [b, 1, IMG_SIZE, IMG_SIZE]),
-                &device,
+                &devices[0],
             );
             let logits = model.valid().forward(x);
             let preds: Vec<i32> = logits.argmax(1).into_data().try_to_vec().unwrap();
