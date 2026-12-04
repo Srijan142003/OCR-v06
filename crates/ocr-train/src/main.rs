@@ -427,9 +427,7 @@ fn main() {
     fs::create_dir_all(&output_dir).unwrap();
 
     #[cfg(feature = "train-cuda")]
-    let devices: Vec<Device> = (0..detect_cuda_gpu_count())
-        .map(|id| Device::cuda(id).autodiff())
-        .collect();
+    let devices: Vec<Device> = vec![Device::cuda(0).autodiff()];
     #[cfg(not(feature = "train-cuda"))]
     let devices: Vec<Device> = vec![Device::flex().autodiff()];
 
@@ -578,6 +576,16 @@ fn main() {
             }
 
             steps += 1;
+            if steps == 1 || steps % 400 == 0 {
+                println!(
+                    "  [Epoch {:02}/{:02}] step {}/{} | running_loss = {:.4}",
+                    epoch,
+                    epochs,
+                    steps,
+                    indices.len().div_ceil(batch_size),
+                    train_loss_sum / steps as f32
+                );
+            }
         }
 
         let mut correct = 0usize;
