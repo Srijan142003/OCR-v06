@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: ocr-v06
+    runtime: rust
+    plan: free
+    buildCommand: cargo build --release -p ocr-app
+    startCommand: ./target/release/ocr-app --serve
